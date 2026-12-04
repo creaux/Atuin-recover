@@ -16,7 +16,7 @@ storage forms; delete records).
 ## Usage
 
 Everything happens in the directory that holds `atuin_recover.py`. Put `records.db` and
-`key` next to the script and run it with no arguments. It writes `recovered_bash_history`
+`key` next to the script and run it with no arguments. It writes `.bash_history`
 into that same directory, from whatever directory you start it in:
 
 ```
@@ -24,7 +24,7 @@ atuin-recover/
 ├── atuin_recover.py
 ├── records.db                 <- your copy
 ├── key                        <- your copy
-└── recovered_bash_history     <- written here
+└── .bash_history               <- written here
 ```
 
 ```bash
@@ -38,7 +38,7 @@ not the current working directory. Absolute paths are used as given, and `-o -` 
 Import it into atuin:
 
 ```bash
-HISTFILE=recovered_bash_history atuin import bash
+HISTFILE=.bash_history atuin import bash
 ```
 
 The database is opened read-only (`mode=ro&immutable=1`). If the database came from a live
@@ -49,7 +49,8 @@ atuin it may still have changes in `records.db-wal`; copy it with
 
 | option | meaning |
 |---|---|
-| `-d` / `-k` / `-o` | records.db, key, output (defaults: `records.db`, `key`, `recovered_bash_history` / `recovered_history.jsonl` next to the script) |
+| `-d` / `-k` / `-o` | records.db, key, output (defaults: `records.db`, `key`, `.bash_history` / `history.jsonl` next to the script) |
+| `--force` | overwrite the output if it exists (by default the script refuses, so an existing `.bash_history` is never replaced silently) |
 | `-f bash` / `-f jsonl` | bash history (default) or JSON lines with every decoded field (cwd, exit, duration, session, host, author…) |
 | `--multiline keep\|join\|skip` | multi-line commands. `keep` (default) writes raw lines like bash does, and atuin's bash importer turns **each line** into its own entry. `join` joins the lines with spaces, which gives one entry per command (1:1 with atuin). `skip` drops them. |
 | `--include-deleted` | also export entries deleted in atuin |
@@ -84,10 +85,10 @@ This builds `docker/Dockerfile` (atuin 18.26.0 + Python) and runs `tests/roundtr
 2. **Real backup** (only if `records.db` and `key` sit next to the script): the project
    directory is mounted read-only. The test recovers, imports into a fresh atuin, and checks
    that the counts and the command text are identical.
-3. **Defaults**: a run with no arguments from another directory reads and writes only in the
-   script's directory.
+3. **Defaults**: a run with no arguments from another directory reads `records.db` + `key`
+   and writes `.bash_history`, all in the script's directory. It refuses to overwrite without `--force`.
 
-`records.db`, `key` and `recovered_*` are git-ignored. To make your copies (read-only on the source):
+`records.db`, `key` and `.bash_history` are git-ignored. To make your copies (read-only on the source):
 
 ```bash
 sqlite3 "file:$HOME/.local/share/atuin/records.db?mode=ro" ".backup records.db"

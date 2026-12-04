@@ -100,11 +100,13 @@ cp /work/atuin_recover.py /tmp/proj/
 cp /tmp/syn_records.db /tmp/proj/records.db
 cp /tmp/syn_key /tmp/proj/key
 (cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q)
-[ -f /tmp/proj/recovered_bash_history ] || fail "default output not next to the script"
+[ -f /tmp/proj/.bash_history ] || fail "default .bash_history not next to the script"
+(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q) 2>/dev/null && fail "existing .bash_history overwritten without --force"
+(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q --force) || fail "--force did not overwrite"
 [ -z "$(ls -A /tmp/elsewhere)" ] || fail "files written into the cwd"
 (cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q -d records.db -k key -o out.txt)
 [ -f /tmp/proj/out.txt ] && [ -z "$(ls -A /tmp/elsewhere)" ] || fail "relative paths not resolved against script dir"
-cmp -s /tmp/proj/out.txt /tmp/proj/recovered_bash_history || fail "default and explicit runs differ"
-pass "defaults read/write only in the script's directory"
+cmp -s /tmp/proj/out.txt /tmp/proj/.bash_history || fail "default and explicit runs differ"
+pass "defaults: records.db, key and .bash_history all in the script's directory; no silent overwrite"
 
 echo "ALL TESTS PASSED"

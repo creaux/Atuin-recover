@@ -52,7 +52,7 @@ __version__ = "1.1.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = "records.db"
 DEFAULT_KEY = "key"
-DEFAULT_OUTPUT = {"bash": "recovered_bash_history", "jsonl": "recovered_history.jsonl"}
+DEFAULT_OUTPUT = {"bash": ".bash_history", "jsonl": "history.jsonl"}
 
 
 def in_script_dir(path: str | Path) -> Path:
@@ -403,7 +403,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--every-timestamp", action="store_true",
                    help="write a #epoch line before every command, exactly like bash "
                    "(atuin import then warns about time reversal for same-second commands)")
-    p.add_argument("--strict",action="store_true", help="abort on the first undecryptable record")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite the output file if it already exists")
+    p.add_argument("--strict", action="store_true", help="abort on the first undecryptable record")
     p.add_argument("-q", "--quiet", action="store_true", help="no summary on stderr")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -441,6 +443,9 @@ def main(argv: list[str] | None = None) -> int:
             prev = h.command
         histories = deduped
 
+    if args.output != "-" and Path(args.output).exists() and not args.force:
+        print(f"error: {args.output} already exists; use --force to overwrite", file=sys.stderr)
+        return 2
     if args.output != "-":
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     out = sys.stdout if args.output == "-" else open(args.output, "w", encoding="utf-8", newline="\n")

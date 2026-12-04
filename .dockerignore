@@ -3,4 +3,5 @@
 *.db
 *.db-*
 key
-recovered_*
+*bash_history*
+*.jsonl
