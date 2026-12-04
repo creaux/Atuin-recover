@@ -20,7 +20,8 @@ Format notes (verified against atuin 18.26.0 source):
 * history payload (msgpack): ``u8 type`` (0 = create, 1 = delete), then for
   create a ``bin`` holding ``u16 version`` + array of fields.
 
-Only Python + pip packages (``pycryptodome``, ``msgpack``) are required.
+No third-party packages are required: the standard library is enough (Python 3.7+).
+If ``pycryptodome`` happens to be installed it is used to speed up decryption.
 """
 
 from __future__ import annotations
@@ -36,15 +37,12 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-try:
-    import msgpack
-    from Crypto.Cipher import ChaCha20
-except ImportError as exc:  # pragma: no cover - environment guard
-    sys.exit(
-        f"missing dependency ({exc.name}); install with: pip install -r requirements.txt"
-    )
+try:  # optional accelerator; everything works without it
+    from Crypto.Cipher import ChaCha20 as _FastChaCha20
+except Exception:  # ImportError, or a broken/foreign "Crypto" package
+    _FastChaCha20 = None
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Everything is read from / written to the directory holding this script, unless an
 # absolute path is given. Relative paths are resolved against it too, so the result
@@ -85,8 +83,111 @@ def blake2b(data: bytes, key: bytes = b"", size: int = 32) -> bytes:
     return hashlib.blake2b(data, key=key, digest_size=size).digest()
 
 
+# ---- pure-Python XChaCha20 (libsodium crypto_stream_xchacha20_xor, counter starts at 0)
+
+_SIGMA = struct.unpack("<4I", b"expand 32-byte k")
+_M32 = 0xFFFFFFFF
+
+
+def _chacha_rounds(x: list) -> None:
+    """20 ChaCha rounds in place on a list of 16 uint32."""
+    for _ in range(10):
+        for a, b, c, d in ((0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+                           (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14)):
+            x[a] = (x[a] + x[b]) & _M32; t = x[d] ^ x[a]; x[d] = ((t << 16) | (t >> 16)) & _M32
+            x[c] = (x[c] + x[d]) & _M32; t = x[b] ^ x[c]; x[b] = ((t << 12) | (t >> 20)) & _M32
+            x[a] = (x[a] + x[b]) & _M32; t = x[d] ^ x[a]; x[d] = ((t << 8) | (t >> 24)) & _M32
+            x[c] = (x[c] + x[d]) & _M32; t = x[b] ^ x[c]; x[b] = ((t << 7) | (t >> 25)) & _M32
+
+
+def _hchacha20(key: bytes, nonce16: bytes) -> bytes:
+    x = list(_SIGMA) + list(struct.unpack("<8I", key)) + list(struct.unpack("<4I", nonce16))
+    _chacha_rounds(x)
+    return struct.pack("<8I", *(x[0:4] + x[12:16]))
+
+
+def _chacha20_xor(data: bytes, key: bytes, nonce12: bytes, counter: int = 0) -> bytes:
+    base = list(_SIGMA) + list(struct.unpack("<8I", key)) + [0] + list(struct.unpack("<3I", nonce12))
+    out = bytearray()
+    for off in range(0, len(data), 64):
+        state = base[:]
+        state[12] = (counter + off // 64) & _M32
+        x = state[:]
+        _chacha_rounds(x)
+        ks = struct.pack("<16I", *((x[i] + state[i]) & _M32 for i in range(16)))
+        chunk = data[off:off + 64]
+        out += bytes(c ^ k for c, k in zip(chunk, ks))
+    return bytes(out)
+
+
 def xchacha20(data: bytes, key: bytes, nonce24: bytes) -> bytes:
-    return ChaCha20.new(key=key, nonce=nonce24).decrypt(data)
+    if _FastChaCha20 is not None:
+        return _FastChaCha20.new(key=key, nonce=nonce24).decrypt(data)
+    return _chacha20_xor(data, _hchacha20(key, nonce24[:16]), b"\0\0\0\0" + nonce24[16:])
+
+
+# ---- minimal msgpack decoder (only what atuin writes, plus maps/floats for safety)
+
+
+class _MsgpackReader:
+    def __init__(self, data: bytes):
+        self.data = bytes(data)
+        self.pos = 0
+
+    def _take(self, n: int) -> bytes:
+        if self.pos + n > len(self.data):
+            raise RecoverError("truncated msgpack data")
+        b = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return b
+
+    def _num(self, fmt: str):
+        return struct.unpack(fmt, self._take(struct.calcsize(fmt)))[0]
+
+    def unpack(self):
+        m = self._take(1)[0]
+        if m <= 0x7F:
+            return m
+        if m >= 0xE0:
+            return m - 0x100
+        if 0xA0 <= m <= 0xBF:
+            return self._str(m & 0x1F)
+        if 0x90 <= m <= 0x9F:
+            return [self.unpack() for _ in range(m & 0x0F)]
+        if 0x80 <= m <= 0x8F:
+            return self._map(m & 0x0F)
+        simple = {0xC0: None, 0xC2: False, 0xC3: True}
+        if m in simple:
+            return simple[m]
+        fixed = {0xCC: ">B", 0xCD: ">H", 0xCE: ">I", 0xCF: ">Q",
+                 0xD0: ">b", 0xD1: ">h", 0xD2: ">i", 0xD3: ">q", 0xCA: ">f", 0xCB: ">d"}
+        if m in fixed:
+            return self._num(fixed[m])
+        lens = {0xD9: ">B", 0xDA: ">H", 0xDB: ">I"}
+        if m in lens:
+            return self._str(self._num(lens[m]))
+        lens = {0xC4: ">B", 0xC5: ">H", 0xC6: ">I"}
+        if m in lens:
+            return self._take(self._num(lens[m]))
+        if m in (0xDC, 0xDD):
+            return [self.unpack() for _ in range(self._num(">H" if m == 0xDC else ">I"))]
+        if m in (0xDE, 0xDF):
+            return self._map(self._num(">H" if m == 0xDE else ">I"))
+        raise RecoverError(f"unsupported msgpack marker 0x{m:02x}")
+
+    def _str(self, n: int) -> str:
+        return self._take(n).decode("utf-8", errors="surrogateescape")
+
+    def _map(self, n: int) -> dict:
+        out = {}
+        for _ in range(n):  # explicit order: key before value (dict-comp order differs on 3.7)
+            k = self.unpack()
+            out[k] = self.unpack()
+        return out
+
+
+def msgpack_unpackb(data: bytes):
+    return _MsgpackReader(data).unpack()
 
 
 def pae(*pieces: bytes) -> bytes:
@@ -111,7 +212,7 @@ def load_key(path: Path) -> bytes:
     if len(raw) == 32:
         return raw
     try:
-        obj = msgpack.unpackb(raw)
+        obj = msgpack_unpackb(raw)
     except Exception as exc:
         raise RecoverError(f"key file {path}: unknown encoding ({exc})") from exc
     if isinstance(obj, (bytes, bytearray)) and len(obj) == 32:
@@ -232,16 +333,16 @@ def norm_id(s: str) -> str:
 
 def decode_history(plain: bytes, version: str) -> tuple[str, History | str]:
     """Return ("create", History) or ("delete", history_id)."""
-    up = msgpack.Unpacker(raw=False, strict_map_key=False)
-    up.feed(plain)
+    up = _MsgpackReader(plain)
     kind = up.unpack()
     if kind == 1:
         return "delete", norm_id(up.unpack())
     if kind != 0:
         raise RecoverError(f"unknown history record type {kind}")
     inner = up.unpack()  # bin
-    iu = msgpack.Unpacker(raw=False, strict_map_key=False)
-    iu.feed(inner)
+    if not isinstance(inner, bytes):
+        raise RecoverError("history create record without bin payload")
+    iu = _MsgpackReader(inner)
     real_version = iu.unpack()
     expected = HISTORY_VERSIONS.get(version)
     if expected is None:

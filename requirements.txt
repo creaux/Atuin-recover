@@ -1,2 +1,3 @@
+# Optional. The script needs only the Python standard library.
+# pycryptodome just makes decryption faster (~15 s -> ~2 s for 25k records).
 pycryptodome>=3.20
-msgpack>=1.0

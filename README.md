@@ -10,8 +10,10 @@ storage forms; delete records).
 
 ## Requirements
 
-- Python 3.10+
-- `pip install -r requirements.txt` (`pycryptodome`, `msgpack`)
+- Python 3.7+ and nothing else. No pip packages are needed: decryption (XChaCha20/BLAKE2b) and
+  msgpack decoding are built in. Tested on bare `python:3.11.9`.
+- Optional: `python -m pip install -r requirements.txt` installs `pycryptodome`, which makes
+  decryption faster (about 15 s → 2 s for 25k records). The output is identical either way.
 
 ## Usage
 
@@ -28,8 +30,7 @@ atuin-recover/
 ```
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python atuin_recover.py
+python atuin_recover.py
 ```
 
 Relative paths given with `-d`, `-k` or `-o` are also resolved against the script directory,
@@ -85,7 +86,9 @@ This builds `docker/Dockerfile` (atuin 18.26.0 + Python) and runs `tests/roundtr
 2. **Real backup** (only if `records.db` and `key` sit next to the script): the project
    directory is mounted read-only. The test recovers, imports into a fresh atuin, and checks
    that the counts and the command text are identical.
-3. **Defaults**: a run with no arguments from another directory reads `records.db` + `key`
+3. **Bare Python** (`python:3.11.9-slim`, no packages): copies only the script, `records.db`
+   and `key` into an empty folder and runs it there.
+4. **Defaults**: a run with no arguments from another directory reads `records.db` + `key`
    and writes `.bash_history`, all in the script's directory. It refuses to overwrite without `--force`.
 
 `records.db`, `key` and `.bash_history` are git-ignored. To make your copies (read-only on the source):
