@@ -9,3 +9,5 @@ data/
 key
 *bash_history*
 *.jsonl
+backup/
+bashrc-history-*

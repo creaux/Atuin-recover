@@ -31,10 +31,13 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import re
 import sqlite3
 import struct
 import sys
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from pathlib import Path
 
 try:  # optional accelerator; everything works without it
@@ -42,20 +45,118 @@ try:  # optional accelerator; everything works without it
 except Exception:  # ImportError, or a broken/foreign "Crypto" package
     _FastChaCha20 = None
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 
-# Everything is read from / written to the directory holding this script, unless an
-# absolute path is given. Relative paths are resolved against it too, so the result
-# does not depend on the current working directory.
+# Output goes to <folder of this script>/backup/ by default (created when missing).
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_DB = "records.db"
-DEFAULT_KEY = "key"
-DEFAULT_OUTPUT = {"bash": ".bash_history", "jsonl": "history.jsonl"}
+DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "backup"
+OUTPUT_EXT = {"bash": ".txt", "jsonl": ".jsonl"}
 
 
-def in_script_dir(path: str | Path) -> Path:
-    path = Path(path).expanduser()
-    return path if path.is_absolute() else SCRIPT_DIR / path
+# --------------------------------------------------------------------------- atuin paths
+#
+# Mirrors atuin 18.26 (crates/atuin-common/src/dirs.rs + atuin-client settings). The
+# logic is identical on Windows, Linux and macOS; only "home" differs (%USERPROFILE% on
+# Windows, $HOME elsewhere), which Path.home() already handles.
+
+
+def _env_path(name: str) -> Path | None:
+    value = os.environ.get(name, "").strip()
+    return Path(os.path.expandvars(value)).expanduser() if value else None
+
+
+def _expand(value: str, base: Path) -> Path:
+    p = Path(os.path.expandvars(value)).expanduser()
+    return p if p.is_absolute() else base / p
+
+
+def _xdg(name: str, default: Path) -> Path:
+    value = _env_path(name)
+    return value if value is not None and value.is_absolute() else default
+
+
+def atuin_home() -> tuple[Path, bool]:
+    """($ATUIN_HOME or ~/.atuin, whether ATUIN_HOME was set)."""
+    env = _env_path("ATUIN_HOME")
+    if env is not None and env.is_absolute():
+        return env, True
+    return Path.home() / ".atuin", False
+
+
+def legacy_data_dirs() -> list[Path]:
+    home = Path.home()
+    dirs = [_xdg("XDG_DATA_HOME", home / ".local" / "share") / "atuin",
+            home / ".local" / "share" / "atuin"]
+    return list(dict.fromkeys(dirs))
+
+
+def atuin_config_file() -> Path | None:
+    cfg = _env_path("ATUIN_CONFIG_DIR")
+    if cfg is not None:
+        return (cfg if cfg.is_absolute() else Path.cwd() / cfg) / "config.toml"
+    home, is_set = atuin_home()
+    candidates = [home / "config.toml"]
+    if not is_set:
+        legacy = _xdg("XDG_CONFIG_HOME", Path.home() / ".config") / "atuin" / "config.toml"
+        candidates += [legacy, Path.home() / ".config" / "atuin" / "config.toml"]
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
+def _read_top_level_toml(path: Path) -> dict:
+    """Top-level string settings of config.toml (tomllib on 3.11+, tiny parser before)."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(text)
+        return {k: v for k, v in data.items() if isinstance(v, str)}
+    except ImportError:
+        pass
+    except Exception:
+        return {}  # unparsable config: atuin would fail too; fall back to defaults
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            break
+        m = re.match(r'^([A-Za-z_]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|\'([^\']*)\')\s*(#.*)?$', line)
+        if m:
+            out[m.group(1)] = m.group(3) if m.group(3) is not None else \
+                m.group(2).encode().decode("unicode_escape")
+    return out
+
+
+def default_atuin_paths() -> dict:
+    """Locate the live atuin records.db and key, returning paths plus how they were found."""
+    config_file = atuin_config_file()
+    config = _read_top_level_toml(config_file) if config_file else {}
+    base = config_file.parent if config_file else Path.cwd()
+
+    def setting(name: str) -> tuple[Path, str] | None:
+        env = os.environ.get("ATUIN_" + name.upper(), "").strip()
+        if env:
+            return _expand(env, Path.cwd()), f"$ATUIN_{name.upper()}"
+        if config.get(name):
+            return _expand(config[name], base), f"{name} in {config_file}"
+        return None
+
+    data = setting("data_dir")
+    if data is None:
+        home, is_set = atuin_home()
+        data_dir = home / "data"
+        how = "$ATUIN_HOME/data" if is_set else "~/.atuin/data"
+        if not is_set and not data_dir.exists():
+            for legacy in legacy_data_dirs():
+                if legacy.exists():
+                    data_dir, how = legacy, "legacy data dir"
+                    break
+        data = (data_dir, how)
+
+    records = setting("record_store_path") or (data[0] / "records.db", data[1])
+    key = setting("key_path") or (data[0] / "key", data[1])
+    return {"records": records, "key": key, "config": config_file}
 
 TOKEN_PREFIX = "v4.local."
 WPK_PREFIX = "k4.local-wrap.pie."
@@ -375,9 +476,26 @@ def decode_history(plain: bytes, version: str) -> tuple[str, History | str]:
     return "create", h
 
 
+def open_readonly(db: Path) -> sqlite3.Connection:
+    """Open records.db strictly read-only; never writes to the file or its WAL.
+
+    mode=ro still reads a live database's WAL, so the newest history is included even
+    while atuin is running. If that is impossible (e.g. no permission to create the
+    -shm file), fall back to immutable=1, which reads only the main file.
+    """
+    uri = db.resolve().as_uri()  # file:///C:/... on Windows, percent-encoded spaces
+    try:
+        con = sqlite3.connect(uri + "?mode=ro", uri=True)
+        con.execute("select count(*) from store").fetchone()
+        return con
+    except sqlite3.Error:
+        con = sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True)
+        con.execute("select count(*) from store").fetchone()
+        return con
+
+
 def iter_store(db: Path, tag: str = "history"):
-    uri = f"file:{db}?mode=ro&immutable=1"
-    con = sqlite3.connect(uri, uri=True)
+    con = open_readonly(db)
     try:
         cur = con.execute(
             "select id, idx, host, tag, timestamp, version, data, cek from store "
@@ -475,25 +593,30 @@ def write_jsonl(histories, out, stats: Stats) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="atuin_recover",
-        description="Decrypt an atuin records.db with its key and export history "
-        "as a bash_history file (importable via `atuin import bash`). "
-        f"All relative paths are resolved against the script directory ({SCRIPT_DIR}).",
+        description="Decrypt atuin's records.db with its key and export the history as a "
+        "bash_history file that `atuin import bash` reads back. By default it reads the "
+        "records.db and key of the atuin installed for this user (read-only) and writes "
+        "backup/bashrc-history-<datetime>.txt next to this script.",
     )
-    p.add_argument("-d", "--db", default=DEFAULT_DB,
-                   help=f"records.db (default: {DEFAULT_DB} next to this script)")
-    p.add_argument("-k", "--key", default=DEFAULT_KEY,
-                   help=f"atuin key file (default: {DEFAULT_KEY} next to this script)")
-    p.add_argument("-o", "--output", default=None,
-                   help=f"output file (default: {DEFAULT_OUTPUT['bash']} or "
-                   f"{DEFAULT_OUTPUT['jsonl']} next to this script; '-' for stdout)")
+    p.add_argument("-r", "--records", type=Path, default=None,
+                   help="records.db to read (default: the live atuin records.db)")
+    p.add_argument("-k", "--key", type=Path, default=None,
+                   help="atuin key file (default: the live atuin key)")
+    p.add_argument("-o", "--output-dir", type=Path, default=None,
+                   help=f"directory for the backup file, created if missing "
+                   f"(default: {DEFAULT_OUTPUT_DIR})")
+    p.add_argument("--output-file", type=Path, default=None,
+                   help="exact output file path instead of <output-dir>/bashrc-history-<datetime>")
+    p.add_argument("--show-paths", action="store_true",
+                   help="print where the atuin records.db and key were found, then exit")
     p.add_argument(
         "-f", "--format", choices=("bash", "jsonl"), default="bash",
-        help="bash = #epoch + command lines (default); jsonl = every decoded field",
+        help="bash = #epoch + command lines, .txt (default); jsonl = every decoded field",
     )
     p.add_argument("--include-deleted", action="store_true",
                    help="also export entries that were deleted in atuin")
     p.add_argument("--dedup", action="store_true",
-                   help="drop consecutive duplicate commands (bash format only)")
+                   help="drop consecutive duplicate commands")
     p.add_argument("--hostname", action="append", default=[],
                    help="only entries whose atuin hostname (host:user) contains this; repeatable")
     p.add_argument(
@@ -513,22 +636,45 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles/pipes may not be UTF-8
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
     args = build_parser().parse_args(argv)
-    args.db = in_script_dir(args.db)
-    args.key = in_script_dir(args.key)
-    if args.output is None:
-        args.output = DEFAULT_OUTPUT[args.format]
-    if args.output != "-":
-        args.output = str(in_script_dir(args.output))
-    for path in (args.db, args.key):
+    found = default_atuin_paths() if (args.records is None or args.key is None
+                                      or args.show_paths) else None
+    if args.show_paths:
+        print(f"config.toml: {found['config'] or '(none)'}")
+        for name in ("records", "key"):
+            path, how = found[name]
+            print(f"{name:8}: {path}  [{how}{'' if path.is_file() else ', MISSING'}]")
+        print(f"output  : {args.output_dir or DEFAULT_OUTPUT_DIR}")
+        return 0
+
+    records = args.records.expanduser() if args.records else found["records"][0]
+    key_path = args.key.expanduser() if args.key else found["key"][0]
+    for label, path, flag in (("records.db", records, "--records/-r"), ("key", key_path, "--key/-k")):
         if not path.is_file():
-            print(f"error: {path} does not exist", file=sys.stderr)
+            print(f"error: {label} not found: {path}\n       pass its location with {flag}",
+                  file=sys.stderr)
             return 2
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")  # no ':' so it is valid on Windows
+    if args.output_file:
+        output = args.output_file.expanduser()
+    else:
+        out_dir = (args.output_dir.expanduser() if args.output_dir else DEFAULT_OUTPUT_DIR)
+        output = out_dir / f"bashrc-history-{stamp}{OUTPUT_EXT[args.format]}"
+    if output.exists() and not args.force:
+        print(f"error: {output} already exists; use --force to overwrite", file=sys.stderr)
+        return 2
+
     stats = Stats()
     try:
-        key = load_key(args.key)
-        histories = recover(args.db.resolve(), key, stats, strict=args.strict)
-    except (RecoverError, sqlite3.Error) as exc:
+        key = load_key(key_path)
+        histories = recover(records, key, stats, strict=args.strict)
+    except (RecoverError, sqlite3.Error, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
@@ -544,30 +690,29 @@ def main(argv: list[str] | None = None) -> int:
             prev = h.command
         histories = deduped
 
-    if args.output != "-" and Path(args.output).exists() and not args.force:
-        print(f"error: {args.output} already exists; use --force to overwrite", file=sys.stderr)
-        return 2
-    if args.output != "-":
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    out = sys.stdout if args.output == "-" else open(args.output, "w", encoding="utf-8", newline="\n")
     try:
-        if args.format == "jsonl":
-            write_jsonl(histories, out, stats)
-        else:
-            write_bash(histories, out, stats, args.multiline, args.every_timestamp)
-    finally:
-        if out is not sys.stdout:
-            out.close()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        tmp = output.with_name(output.name + ".partial")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as out:
+            if args.format == "jsonl":
+                write_jsonl(histories, out, stats)
+            else:
+                write_bash(histories, out, stats, args.multiline, args.every_timestamp)
+        os.replace(tmp, output)  # only a complete file ever appears under the final name
+    except OSError as exc:
+        print(f"error: cannot write {output}: {exc}", file=sys.stderr)
+        return 1
 
     if not args.quiet:
         print(
+            f"records.db: {records}\nkey:        {key_path}\n"
             f"records: {stats.records}  creates: {stats.creates}  deletes: {stats.deletes}  "
             f"undecryptable: {stats.failed}\n"
             f"deleted entries: {stats.deleted_entries} "
             f"({'included' if args.include_deleted else 'excluded'})  "
             f"multi-line: {stats.multiline} ({args.multiline})  "
             f"empty skipped: {stats.skipped_empty}\n"
-            f"written: {stats.written} -> {args.output}",
+            f"written: {stats.written} -> {output}",
             file=sys.stderr,
         )
         for msg, count in stats.errors.items():

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs INSIDE the sandbox container (see tests/run_docker_tests.sh).
-# /work is the project (read-only), /backup optionally holds records.db + key (read-only).
+# /work is the project (read-only); records.db + key there (optional) are tested read-only.
 set -euo pipefail
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -40,11 +40,11 @@ sqlite3 "$DATA/records.db" ".backup /tmp/syn_records.db"   # WAL-safe copy
 cp $DATA/key /tmp/syn_key
 list_cmds > /tmp/syn_expected   # what atuin itself reports
 
-python3 /work/atuin_recover.py -d /tmp/syn_records.db -k /tmp/syn_key -f jsonl -o /tmp/syn.jsonl -q
+python3 /work/atuin_recover.py -r /tmp/syn_records.db -k /tmp/syn_key -f jsonl --output-file /tmp/syn.jsonl -q
 grep -q 'secret-to-delete' /tmp/syn.jsonl && fail "deleted entry was exported"
 pass "deleted entry excluded"
 
-python3 /work/atuin_recover.py -d /tmp/syn_records.db -k /tmp/syn_key --multiline join -o /tmp/syn_bash_history
+python3 /work/atuin_recover.py -r /tmp/syn_records.db -k /tmp/syn_key --multiline join --output-file /tmp/syn_bash_history
 fresh_home
 HISTFILE=/tmp/syn_bash_history atuin import bash >/tmp/import.log 2>&1 || { tail /tmp/import.log; fail 'import failed'; }
   ! grep -q 'time reversal' /tmp/import.log || fail 'time reversal warnings'
@@ -68,10 +68,10 @@ pass "synthetic: timestamps preserved (second precision)"
 if [ -f /work/records.db ] && [ -f /work/key ]; then
   echo "== real backup (records.db + key next to the script, read-only mount)"
   cp /work/records.db /tmp/real_records.db
-  python3 /work/atuin_recover.py -d /tmp/real_records.db -k /work/key -o /tmp/real_bash_history
+  python3 /work/atuin_recover.py -r /tmp/real_records.db -k /work/key --output-file /tmp/real_bash_history
   # independent count: every live, non-empty command decoded from the store
-  expected=$(python3 /work/atuin_recover.py -d /tmp/real_records.db -k /work/key -f jsonl -o - -q \
-    | python3 -c 'import sys,json; print(sum(1 for l in sys.stdin if json.loads(l)["command"].strip()))')
+  python3 /work/atuin_recover.py -r /tmp/real_records.db -k /work/key -f jsonl --output-file /tmp/real.jsonl -q
+  expected=$(python3 -c 'import sys,json; print(sum(1 for l in open("/tmp/real.jsonl") if json.loads(l)["command"].strip()))')
   # with --multiline keep, atuin splits multi-line commands into one entry per non-empty line
   expected_lines=$(grep -v '^#[0-9]\+$' /tmp/real_bash_history | grep -c -v '^$')
   fresh_home
@@ -81,7 +81,7 @@ if [ -f /work/records.db ] && [ -f /work/key ]; then
   [ "$got" -eq "$expected_lines" ] || fail "keep mode: expected $expected_lines imported rows, got $got"
   pass "real: $expected entries exported, $got rows imported by atuin (multi-line split per line)"
 
-  python3 /work/atuin_recover.py -d /tmp/real_records.db -k /work/key --multiline join -o /tmp/real_join -q
+  python3 /work/atuin_recover.py -r /tmp/real_records.db -k /work/key --multiline join --output-file /tmp/real_join -q
   fresh_home
   HISTFILE=/tmp/real_join atuin import bash >/tmp/import.log 2>&1 || { tail /tmp/import.log; fail 'import failed'; }
   ! grep -q 'time reversal' /tmp/import.log || fail 'time reversal warnings'
@@ -93,20 +93,9 @@ if [ -f /work/records.db ] && [ -f /work/key ]; then
   cmp -s /tmp/want /tmp/have || { diff /tmp/want /tmp/have | head; fail "imported commands differ"; }
   pass "real: imported command text identical to exported file"
 fi
-############################################################ 3. defaults = script directory
-echo "== defaults: no arguments, run from another cwd"
-mkdir -p /tmp/proj /tmp/elsewhere
-cp /work/atuin_recover.py /tmp/proj/
-cp /tmp/syn_records.db /tmp/proj/records.db
-cp /tmp/syn_key /tmp/proj/key
-(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q)
-[ -f /tmp/proj/.bash_history ] || fail "default .bash_history not next to the script"
-(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q) 2>/dev/null && fail "existing .bash_history overwritten without --force"
-(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q --force) || fail "--force did not overwrite"
-[ -z "$(ls -A /tmp/elsewhere)" ] || fail "files written into the cwd"
-(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q -d records.db -k key -o out.txt)
-[ -f /tmp/proj/out.txt ] && [ -z "$(ls -A /tmp/elsewhere)" ] || fail "relative paths not resolved against script dir"
-cmp -s /tmp/proj/out.txt /tmp/proj/.bash_history || fail "default and explicit runs differ"
-pass "defaults: records.db, key and .bash_history all in the script's directory; no silent overwrite"
+############################################################ 3. live atuin defaults (Python e2e)
+echo "== e2e against the sandbox's own atuin (defaults, overrides, import)"
+rm -rf "$DATA" "$HOME/.local/share/atuin"
+ATUIN_RECOVER_E2E=1 python3 /work/tests/e2e_live_atuin.py
 
 echo "ALL TESTS PASSED"

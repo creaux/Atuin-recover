@@ -14,8 +14,8 @@ if [ -f records.db ] && [ -f key ]; then
     set -e
     python -c "import Crypto" 2>/dev/null && { echo "FAIL: Crypto unexpectedly present"; exit 1; }
     mkdir /dest && cp /src/atuin_recover.py /src/records.db /src/key /dest/
-    cd / && python /dest/atuin_recover.py -q
-    python /dest/atuin_recover.py -q -o /tmp/fast_check --force
-    n=$(grep -vc "^#[0-9]*$" /dest/.bash_history)
-    [ "$n" -gt 0 ] && echo "PASS: bare python wrote /dest/.bash_history ($n lines), nothing needed but the stdlib"'
+    cd / && python /dest/atuin_recover.py -q -r /dest/records.db -k /dest/key
+    f=$(ls /dest/backup/bashrc-history-*.txt)
+    n=$(grep -vc "^#[0-9]*$" "$f")
+    [ "$n" -gt 0 ] && echo "PASS: bare python wrote $f ($n lines), nothing needed but the stdlib"'
 fi

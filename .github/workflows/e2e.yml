@@ -1,0 +1,46 @@
+name: e2e
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      ATUIN_VERSION: "18.26.0"
+      PYTHONUTF8: "0"   # test the platform's default encodings, not UTF-8 mode
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"   # no pip install: the script needs only the stdlib
+
+      - name: Install atuin ${{ env.ATUIN_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Windows-X64) asset=atuin-x86_64-pc-windows-msvc.zip ;;
+            Linux-X64)   asset=atuin-x86_64-unknown-linux-gnu.tar.gz ;;
+            macOS-ARM64) asset=atuin-aarch64-apple-darwin.tar.gz ;;
+            macOS-X64)   asset=atuin-x86_64-apple-darwin.tar.gz ;;
+            *) echo "unsupported $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/atuin" && cd "$RUNNER_TEMP/atuin"
+          curl -fsSL -o "$asset" "https://github.com/atuinsh/atuin/releases/download/v${ATUIN_VERSION}/${asset}"
+          case "$asset" in *.zip) unzip -q "$asset" ;; *) tar -xzf "$asset" ;; esac
+          bin=$(find . -type f \( -name atuin -o -name atuin.exe \) | head -1)
+          dirname "$(cd "$(dirname "$bin")" && pwd -W 2>/dev/null || pwd)/x" >> "$GITHUB_PATH"
+
+      - name: End-to-end test (real atuin, default paths)
+        env:
+          ATUIN_RECOVER_E2E: "1"
+        run: python tests/e2e_live_atuin.py
