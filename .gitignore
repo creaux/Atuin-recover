@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+# real history + key: never commit
+data/
+*.db
+*.db-wal
+*.db-shm
+key
+*bash_history*
+*.jsonl

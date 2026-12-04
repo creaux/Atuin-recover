@@ -1,0 +1,83 @@
+# atuin-recover
+
+Recover your shell history when all you have left is atuin's **`records.db`** and **`key`**.
+
+The script decrypts the encrypted record store offline and writes a `~/.bash_history`-style
+file (`#<epoch>` timestamp lines + commands) that `atuin import bash` reads back.
+
+Verified against **atuin 18.26.0** (history record versions `v0`, `v1`, `v2`; TEXT and BLOB
+storage forms; delete records).
+
+## Requirements
+
+- Python 3.10+
+- `pip install -r requirements.txt` (`pycryptodome`, `msgpack`)
+
+## Usage
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python atuin_recover.py -d /path/to/records.db -k /path/to/key -o recovered_bash_history
+```
+
+Import it into atuin:
+
+```bash
+HISTFILE=recovered_bash_history atuin import bash
+```
+
+The database is opened read-only (`mode=ro&immutable=1`). If the database came from a live
+atuin it may still have changes in `records.db-wal`; copy it with
+`sqlite3 records.db ".backup copy.db"` first (or keep the `-wal` file next to it).
+
+### Options
+
+| option | meaning |
+|---|---|
+| `-f bash` / `-f jsonl` | bash history (default) or JSON lines with every decoded field (cwd, exit, duration, session, host, author…) |
+| `--multiline keep\|join\|skip` | multi-line commands. `keep` (default) writes raw lines like bash does, and atuin's bash importer turns **each line** into its own entry. `join` joins the lines with spaces, which gives one entry per command (1:1 with atuin). `skip` drops them. |
+| `--include-deleted` | also export entries deleted in atuin |
+| `--hostname STR` | only entries whose atuin `host:user` contains STR (repeatable) |
+| `--dedup` | drop consecutive duplicates |
+| `--every-timestamp` | write `#epoch` before every command. By default it is written only when the second changes, which avoids atuin's "time reversal" warnings and keeps order. |
+| `--strict` | stop at the first record that fails to decrypt (default: skip it and count it) |
+
+The summary on stderr shows records, creates, deletes, failures and the number of entries written.
+
+## How it works
+
+| layer | format |
+|---|---|
+| key file | base64 of raw 32 bytes, msgpack `bin8`, or msgpack array of 32 ints |
+| record | PASETO `v4.local` token (XChaCha20 + BLAKE2b), no footer |
+| CEK | per-record key wrapped with PASERK `k4.local-wrap.pie`, checked against `k4.lid` |
+| implicit assertion | `{"id","idx","version","tag","host"}` compact JSON |
+| payload | JSON `{"data": base64url}` → msgpack: `0` + bin(`u16 version` + field array) for create, `1` + id for delete |
+
+## Testing (isolated Docker, never touches the host's atuin)
+
+```bash
+./tests/run_docker_tests.sh
+```
+
+This builds `docker/Dockerfile` (atuin 18.26.0 + Python) and runs `tests/roundtrip_in_container.sh`:
+
+1. **Synthetic**: creates history in a fresh atuin inside the container, including unicode,
+   quotes, a multi-line command and a deleted entry. It recovers the history, imports it into
+   a fresh atuin, and checks the count, the content, the deletion and the timestamps.
+2. **Real backup** (only if `data/original/records.db` and `data/original/key` exist, mounted
+   read-only): recovers, imports into a fresh atuin, and checks that the counts and the command
+   text are identical.
+
+`data/` is git-ignored. Put your copies there:
+
+```bash
+mkdir -p data/original
+sqlite3 ~/.local/share/atuin/records.db ".backup data/original/records.db"
+cp ~/.local/share/atuin/key data/original/key
+```
+
+## Limitations
+
+- bash history stores seconds only, so duration, exit code, cwd and session are lost in the bash format. Use `-f jsonl` to keep them.
+- Entries that only exist in `history.db` and were never written to the record store cannot be recovered from `records.db`.
