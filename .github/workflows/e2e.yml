@@ -17,11 +17,13 @@ jobs:
       ATUIN_VERSION: "18.26.0"
       PYTHONUTF8: "0"   # test the platform's default encodings, not UTF-8 mode
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: "3.11.9"   # no pip install: the script needs only the stdlib
+          # no pip install: the script needs only the stdlib. 3.11.9 is not built for the
+          # newest Ubuntu image, so Linux uses the latest 3.11 (Docker tests cover 3.11.9).
+          python-version: ${{ matrix.os == 'ubuntu-latest' && '3.11' || '3.11.9' }}
 
       - name: Install atuin ${{ env.ATUIN_VERSION }}
         shell: bash
