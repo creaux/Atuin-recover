@@ -15,10 +15,25 @@ storage forms; delete records).
 
 ## Usage
 
+Everything happens in the directory that holds `atuin_recover.py`. Put `records.db` and
+`key` next to the script and run it with no arguments. It writes `recovered_bash_history`
+into that same directory, from whatever directory you start it in:
+
+```
+atuin-recover/
+├── atuin_recover.py
+├── records.db                 <- your copy
+├── key                        <- your copy
+└── recovered_bash_history     <- written here
+```
+
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python atuin_recover.py -d /path/to/records.db -k /path/to/key -o recovered_bash_history
+.venv/bin/python atuin_recover.py
 ```
+
+Relative paths given with `-d`, `-k` or `-o` are also resolved against the script directory,
+not the current working directory. Absolute paths are used as given, and `-o -` prints to stdout.
 
 Import it into atuin:
 
@@ -34,6 +49,7 @@ atuin it may still have changes in `records.db-wal`; copy it with
 
 | option | meaning |
 |---|---|
+| `-d` / `-k` / `-o` | records.db, key, output (defaults: `records.db`, `key`, `recovered_bash_history` / `recovered_history.jsonl` next to the script) |
 | `-f bash` / `-f jsonl` | bash history (default) or JSON lines with every decoded field (cwd, exit, duration, session, host, author…) |
 | `--multiline keep\|join\|skip` | multi-line commands. `keep` (default) writes raw lines like bash does, and atuin's bash importer turns **each line** into its own entry. `join` joins the lines with spaces, which gives one entry per command (1:1 with atuin). `skip` drops them. |
 | `--include-deleted` | also export entries deleted in atuin |
@@ -65,16 +81,17 @@ This builds `docker/Dockerfile` (atuin 18.26.0 + Python) and runs `tests/roundtr
 1. **Synthetic**: creates history in a fresh atuin inside the container, including unicode,
    quotes, a multi-line command and a deleted entry. It recovers the history, imports it into
    a fresh atuin, and checks the count, the content, the deletion and the timestamps.
-2. **Real backup** (only if `data/original/records.db` and `data/original/key` exist, mounted
-   read-only): recovers, imports into a fresh atuin, and checks that the counts and the command
-   text are identical.
+2. **Real backup** (only if `records.db` and `key` sit next to the script): the project
+   directory is mounted read-only. The test recovers, imports into a fresh atuin, and checks
+   that the counts and the command text are identical.
+3. **Defaults**: a run with no arguments from another directory reads and writes only in the
+   script's directory.
 
-`data/` is git-ignored. Put your copies there:
+`records.db`, `key` and `recovered_*` are git-ignored. To make your copies (read-only on the source):
 
 ```bash
-mkdir -p data/original
-sqlite3 ~/.local/share/atuin/records.db ".backup data/original/records.db"
-cp ~/.local/share/atuin/key data/original/key
+sqlite3 "file:$HOME/.local/share/atuin/records.db?mode=ro" ".backup records.db"
+cp ~/.local/share/atuin/key key
 ```
 
 ## Limitations

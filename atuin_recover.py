@@ -44,7 +44,20 @@ except ImportError as exc:  # pragma: no cover - environment guard
         f"missing dependency ({exc.name}); install with: pip install -r requirements.txt"
     )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+
+# Everything is read from / written to the directory holding this script, unless an
+# absolute path is given. Relative paths are resolved against it too, so the result
+# does not depend on the current working directory.
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_DB = "records.db"
+DEFAULT_KEY = "key"
+DEFAULT_OUTPUT = {"bash": "recovered_bash_history", "jsonl": "recovered_history.jsonl"}
+
+
+def in_script_dir(path: str | Path) -> Path:
+    path = Path(path).expanduser()
+    return path if path.is_absolute() else SCRIPT_DIR / path
 
 TOKEN_PREFIX = "v4.local."
 WPK_PREFIX = "k4.local-wrap.pie."
@@ -362,11 +375,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="atuin_recover",
         description="Decrypt an atuin records.db with its key and export history "
-        "as a bash_history file (importable via `atuin import bash`).",
+        "as a bash_history file (importable via `atuin import bash`). "
+        f"All relative paths are resolved against the script directory ({SCRIPT_DIR}).",
     )
-    p.add_argument("-d", "--db", type=Path, required=True, help="path to records.db")
-    p.add_argument("-k", "--key", type=Path, required=True, help="path to atuin key file")
-    p.add_argument("-o", "--output", default="-", help="output file (default: stdout)")
+    p.add_argument("-d", "--db", default=DEFAULT_DB,
+                   help=f"records.db (default: {DEFAULT_DB} next to this script)")
+    p.add_argument("-k", "--key", default=DEFAULT_KEY,
+                   help=f"atuin key file (default: {DEFAULT_KEY} next to this script)")
+    p.add_argument("-o", "--output", default=None,
+                   help=f"output file (default: {DEFAULT_OUTPUT['bash']} or "
+                   f"{DEFAULT_OUTPUT['jsonl']} next to this script; '-' for stdout)")
     p.add_argument(
         "-f", "--format", choices=("bash", "jsonl"), default="bash",
         help="bash = #epoch + command lines (default); jsonl = every decoded field",
@@ -393,6 +411,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    args.db = in_script_dir(args.db)
+    args.key = in_script_dir(args.key)
+    if args.output is None:
+        args.output = DEFAULT_OUTPUT[args.format]
+    if args.output != "-":
+        args.output = str(in_script_dir(args.output))
     for path in (args.db, args.key):
         if not path.is_file():
             print(f"error: {path} does not exist", file=sys.stderr)

@@ -65,12 +65,12 @@ EOF
 pass "synthetic: timestamps preserved (second precision)"
 
 ############################################################ 2. real backup
-if [ -f /backup/records.db ] && [ -f /backup/key ]; then
-  echo "== real backup (copy of laptop records.db, read-only mount)"
-  cp /backup/records.db /tmp/real_records.db
-  python3 /work/atuin_recover.py -d /tmp/real_records.db -k /backup/key -o /tmp/real_bash_history
+if [ -f /work/records.db ] && [ -f /work/key ]; then
+  echo "== real backup (records.db + key next to the script, read-only mount)"
+  cp /work/records.db /tmp/real_records.db
+  python3 /work/atuin_recover.py -d /tmp/real_records.db -k /work/key -o /tmp/real_bash_history
   # independent count: every live, non-empty command decoded from the store
-  expected=$(python3 /work/atuin_recover.py -d /tmp/real_records.db -k /backup/key -f jsonl -q \
+  expected=$(python3 /work/atuin_recover.py -d /tmp/real_records.db -k /work/key -f jsonl -o - -q \
     | python3 -c 'import sys,json; print(sum(1 for l in sys.stdin if json.loads(l)["command"].strip()))')
   # with --multiline keep, atuin splits multi-line commands into one entry per non-empty line
   expected_lines=$(grep -v '^#[0-9]\+$' /tmp/real_bash_history | grep -c -v '^$')
@@ -81,7 +81,7 @@ if [ -f /backup/records.db ] && [ -f /backup/key ]; then
   [ "$got" -eq "$expected_lines" ] || fail "keep mode: expected $expected_lines imported rows, got $got"
   pass "real: $expected entries exported, $got rows imported by atuin (multi-line split per line)"
 
-  python3 /work/atuin_recover.py -d /tmp/real_records.db -k /backup/key --multiline join -o /tmp/real_join -q
+  python3 /work/atuin_recover.py -d /tmp/real_records.db -k /work/key --multiline join -o /tmp/real_join -q
   fresh_home
   HISTFILE=/tmp/real_join atuin import bash >/tmp/import.log 2>&1 || { tail /tmp/import.log; fail 'import failed'; }
   ! grep -q 'time reversal' /tmp/import.log || fail 'time reversal warnings'
@@ -92,6 +92,19 @@ if [ -f /backup/records.db ] && [ -f /backup/key ]; then
   sqlite3 "$DATA/history.db" 'select command from history' | sort > /tmp/have
   cmp -s /tmp/want /tmp/have || { diff /tmp/want /tmp/have | head; fail "imported commands differ"; }
   pass "real: imported command text identical to exported file"
-  cp /tmp/real_bash_history /out/recovered_bash_history 2>/dev/null || true
 fi
+############################################################ 3. defaults = script directory
+echo "== defaults: no arguments, run from another cwd"
+mkdir -p /tmp/proj /tmp/elsewhere
+cp /work/atuin_recover.py /tmp/proj/
+cp /tmp/syn_records.db /tmp/proj/records.db
+cp /tmp/syn_key /tmp/proj/key
+(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q)
+[ -f /tmp/proj/recovered_bash_history ] || fail "default output not next to the script"
+[ -z "$(ls -A /tmp/elsewhere)" ] || fail "files written into the cwd"
+(cd /tmp/elsewhere && python3 /tmp/proj/atuin_recover.py -q -d records.db -k key -o out.txt)
+[ -f /tmp/proj/out.txt ] && [ -z "$(ls -A /tmp/elsewhere)" ] || fail "relative paths not resolved against script dir"
+cmp -s /tmp/proj/out.txt /tmp/proj/recovered_bash_history || fail "default and explicit runs differ"
+pass "defaults read/write only in the script's directory"
+
 echo "ALL TESTS PASSED"

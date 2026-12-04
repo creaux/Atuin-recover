@@ -1,0 +1,6 @@
+.venv/
+.git/
+*.db
+*.db-*
+key
+recovered_*
